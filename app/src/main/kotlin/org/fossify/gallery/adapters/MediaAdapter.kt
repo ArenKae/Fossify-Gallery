@@ -3,6 +3,8 @@ package org.fossify.gallery.adapters
 import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.view.Menu
 import android.view.View
@@ -35,9 +37,13 @@ import org.fossify.commons.extensions.internalStoragePath
 import org.fossify.commons.extensions.isAStorageRootFolder
 import org.fossify.commons.extensions.isAccessibleWithSAFSdk30
 import org.fossify.commons.extensions.isExternalStorageManager
+import org.fossify.commons.extensions.isGif
 import org.fossify.commons.extensions.isImageFast
 import org.fossify.commons.extensions.isPathOnOTG
+import org.fossify.commons.extensions.isRawFast
 import org.fossify.commons.extensions.isRestrictedWithSAFSdk30
+import org.fossify.commons.extensions.isSvg
+import org.fossify.commons.extensions.isVideoFast
 import org.fossify.commons.extensions.needsStupidWritePermissions
 import org.fossify.commons.extensions.recycleBinPath
 import org.fossify.commons.extensions.rescanPaths
@@ -49,10 +55,13 @@ import org.fossify.commons.helpers.isRPlus
 import org.fossify.commons.helpers.sumByLong
 import org.fossify.commons.models.FileDirItem
 import org.fossify.commons.views.MyRecyclerView
+import org.fossify.commons.views.MySquareImageView
 import org.fossify.gallery.R
 import org.fossify.gallery.activities.ViewPagerActivity
 import org.fossify.gallery.databinding.PhotoItemGridBinding
 import org.fossify.gallery.databinding.PhotoItemListBinding
+import org.fossify.gallery.databinding.SubfolderItemGridBinding
+import org.fossify.gallery.databinding.SubfolderItemListBinding
 import org.fossify.gallery.databinding.ThumbnailSectionBinding
 import org.fossify.gallery.databinding.VideoItemGridBinding
 import org.fossify.gallery.databinding.VideoItemListBinding
@@ -78,6 +87,7 @@ import org.fossify.gallery.extensions.tryCopyMoveFilesTo
 import org.fossify.gallery.extensions.updateDBMediaPath
 import org.fossify.gallery.extensions.updateFavorite
 import org.fossify.gallery.extensions.updateFavoritePaths
+import org.fossify.gallery.helpers.FOLDER_MEDIA_CNT_NONE
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_BIG
@@ -87,11 +97,16 @@ import org.fossify.gallery.helpers.SHOW_ALL
 import org.fossify.gallery.helpers.SHOW_FAVORITES
 import org.fossify.gallery.helpers.SHOW_RECYCLE_BIN
 import org.fossify.gallery.helpers.TYPE_GIFS
+import org.fossify.gallery.helpers.TYPE_IMAGES
 import org.fossify.gallery.helpers.TYPE_RAWS
+import org.fossify.gallery.helpers.TYPE_SVGS
+import org.fossify.gallery.helpers.TYPE_VIDEOS
 import org.fossify.gallery.interfaces.MediaOperationsListener
+import org.fossify.gallery.models.Directory
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
 import org.fossify.gallery.models.ThumbnailSection
+import org.fossify.gallery.models.ThumbnailSubfolder
 
 class MediaAdapter(
     activity: BaseSimpleActivity,
@@ -104,6 +119,10 @@ class MediaAdapter(
     itemClick: (Any) -> Unit
 ) : MyRecyclerViewAdapter(activity, recyclerView, itemClick),
     RecyclerViewFastScroller.OnPopupTextUpdate {
+
+    companion object {
+        private const val ITEM_SUBFOLDER = 3
+    }
 
     private val ITEM_SECTION = 0
     private val ITEM_MEDIUM_VIDEO_PORTRAIT = 1
@@ -135,6 +154,12 @@ class MediaAdapter(
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
         val binding = if (viewType == ITEM_SECTION) {
             ThumbnailSectionBinding.inflate(layoutInflater, parent, false)
+        } else if (viewType == ITEM_SUBFOLDER) {
+            if (isListViewType) {
+                SubfolderItemListBinding.inflate(layoutInflater, parent, false)
+            } else {
+                SubfolderItemGridBinding.inflate(layoutInflater, parent, false)
+            }
         } else {
             if (isListViewType) {
                 if (viewType == ITEM_MEDIUM_PHOTO) {
@@ -156,11 +181,12 @@ class MediaAdapter(
     override fun onBindViewHolder(holder: MyRecyclerViewAdapter.ViewHolder, position: Int) {
         val tmbItem = media.getOrNull(position) ?: return
         val allowLongPress = (!isAGetIntent || allowMultiplePicks) && tmbItem is Medium
-        holder.bindView(tmbItem, tmbItem is Medium, allowLongPress) { itemView, adapterPosition ->
-            if (tmbItem is Medium) {
-                setupThumbnail(itemView, tmbItem)
-            } else {
-                setupSection(itemView, tmbItem as ThumbnailSection)
+        val allowClick = tmbItem is Medium || tmbItem is ThumbnailSubfolder
+        holder.bindView(tmbItem, allowClick, allowLongPress) { itemView, adapterPosition ->
+            when (tmbItem) {
+                is Medium -> setupThumbnail(itemView, tmbItem)
+                is ThumbnailSubfolder -> setupSubfolder(itemView, tmbItem.directory)
+                else -> setupSection(itemView, tmbItem as ThumbnailSection)
             }
         }
         bindViewHolder(holder)
@@ -172,6 +198,7 @@ class MediaAdapter(
         val tmbItem = media[position]
         return when {
             tmbItem is ThumbnailSection -> ITEM_SECTION
+            tmbItem is ThumbnailSubfolder -> ITEM_SUBFOLDER
             (tmbItem as Medium).isVideo() || tmbItem.isPortrait() -> ITEM_MEDIUM_VIDEO_PORTRAIT
             else -> ITEM_MEDIUM_PHOTO
         }
@@ -237,7 +264,7 @@ class MediaAdapter(
 
     override fun getSelectableItemCount() = media.filter { it is Medium }.size
 
-    override fun getIsItemSelectable(position: Int) = !isASectionTitle(position)
+    override fun getIsItemSelectable(position: Int) = media.getOrNull(position) is Medium
 
     override fun getItemSelectionKey(position: Int) = (media.getOrNull(position) as? Medium)?.path?.hashCode()
 
@@ -251,7 +278,9 @@ class MediaAdapter(
         super.onViewRecycled(holder)
         if (!activity.isDestroyed) {
             val itemView = holder.itemView
-            val tmb = itemView.allViews.firstOrNull { it.id == R.id.medium_thumbnail }
+            val tmb = itemView.allViews.firstOrNull {
+                it.id == R.id.medium_thumbnail || it.id == R.id.subfolder_thumbnail
+            }
             if (tmb != null) {
                 Glide.with(activity).clear(tmb)
             }
@@ -768,13 +797,109 @@ class MediaAdapter(
         }
     }
 
+    private fun setupSubfolder(view: View, directory: Directory) {
+        var name = directory.name
+        if (config.showFolderMediaCount != FOLDER_MEDIA_CNT_NONE) {
+            name += " (${directory.subfoldersMediaCount})"
+        }
+
+        if (isListViewType) {
+            SubfolderItemListBinding.bind(view).apply {
+                subfolderName.text = name
+                subfolderName.setTextColor(textColor)
+                bindSubfolderThumbnail(directory, subfolderThumbnail, subfolderLock, subfolderFrame, subfolderBadge)
+            }
+        } else {
+            SubfolderItemGridBinding.bind(view).apply {
+                val padding = if (config.thumbnailSpacing <= 1) config.thumbnailSpacing else 0
+                subfolderHolder.setPadding(padding, padding, padding, padding)
+                subfolderName.text = name
+                bindSubfolderThumbnail(directory, subfolderThumbnail, subfolderLock, subfolderFrame, subfolderBadge)
+            }
+        }
+    }
+
+    private fun bindSubfolderThumbnail(
+        directory: Directory,
+        thumbnail: MySquareImageView,
+        lock: ImageView,
+        frame: View,
+        badge: ImageView
+    ) {
+        val roundedCorners = when {
+            isListViewType -> ROUNDED_CORNERS_SMALL
+            config.fileRoundedCorners -> ROUNDED_CORNERS_BIG
+            else -> ROUNDED_CORNERS_NONE
+        }
+
+        val cornerRadius = when (roundedCorners) {
+            ROUNDED_CORNERS_SMALL -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_small)
+            ROUNDED_CORNERS_BIG -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_big)
+            else -> 0f
+        }
+
+        frame.background = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            setStroke(resources.getDimensionPixelSize(R.dimen.subfolder_frame_width), properPrimaryColor)
+            this.cornerRadius = cornerRadius
+        }
+
+        badge.background?.applyColorFilter(properPrimaryColor)
+        badge.applyColorFilter(contrastColor)
+
+        thumbnail.setBackgroundResource(
+            when (roundedCorners) {
+                ROUNDED_CORNERS_SMALL -> R.drawable.placeholder_rounded_small
+                ROUNDED_CORNERS_BIG -> R.drawable.placeholder_rounded_big
+                else -> R.drawable.placeholder_square
+            }
+        )
+
+        if (config.isFolderProtected(directory.path)) {
+            Glide.with(activity).clear(thumbnail)
+            thumbnail.isHorizontalScrolling = scrollHorizontally
+            lock.beVisible()
+            return
+        }
+
+        lock.beGone()
+        activity.loadImage(
+            type = getSubfolderThumbnailType(directory.tmb),
+            path = directory.tmb,
+            target = thumbnail,
+            horizontalScroll = scrollHorizontally,
+            animateGifs = animateGifs,
+            cropThumbnails = cropThumbnails,
+            roundCorners = roundedCorners,
+            signature = directory.getKey(),
+            onError = {
+                thumbnail.scaleType = ImageView.ScaleType.CENTER
+                thumbnail.setImageDrawable(
+                    AppCompatResources.getDrawable(activity, R.drawable.ic_vector_warning_colored)
+                )
+            }
+        )
+    }
+
+    private fun getSubfolderThumbnailType(path: String) = when {
+        path.isVideoFast() -> TYPE_VIDEOS
+        path.isGif() -> TYPE_GIFS
+        path.isRawFast() -> TYPE_RAWS
+        path.isSvg() -> TYPE_SVGS
+        else -> TYPE_IMAGES
+    }
+
     override fun onChange(position: Int): String {
         var realIndex = position
         if (isASectionTitle(position)) {
             realIndex++
         }
 
-        return (media[realIndex] as? Medium)?.getBubbleText(sorting, activity, dateFormat, timeFormat) ?: ""
+        return when (val item = media.getOrNull(realIndex)) {
+            is Medium -> item.getBubbleText(sorting, activity, dateFormat, timeFormat)
+            is ThumbnailSubfolder -> item.directory.name
+            else -> ""
+        }
     }
 
     private fun bindItem(view: View, medium: Medium): MediaItemBinding {

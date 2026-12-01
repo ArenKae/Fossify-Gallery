@@ -1484,7 +1484,8 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         var dirsToShow = getDirsToShow(
             dirs = sortedDirs,
             allDirs = mDirs,
-            currentPathPrefix = mCurrentPathPrefix
+            currentPathPrefix = mCurrentPathPrefix,
+            includeCurrentFolder = false
         ).clone() as ArrayList<Directory>
 
         if (currAdapter == null || forceRecreate) {
@@ -1500,7 +1501,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             ) {
                 val clickedDir = it as Directory
                 val path = clickedDir.path
-                if (clickedDir.subfoldersCount == 1 || !config.groupDirectSubfolders) {
+                if (
+                    clickedDir.subfoldersCount == 1
+                    || !config.groupDirectSubfolders
+                    || clickedDir.containsMediaFilesDirectly
+                ) {
                     if (path != config.tempFolderPath) {
                         itemClicked(path)
                     }

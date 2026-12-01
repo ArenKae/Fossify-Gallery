@@ -5,6 +5,7 @@ import android.view.View
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
+import org.fossify.gallery.models.ThumbnailSubfolder
 
 class GridSpacingItemDecoration(
     val spanCount: Int, val spacing: Int, val isScrollingHorizontally: Boolean, val addSideSpacing: Boolean,
@@ -20,8 +21,11 @@ class GridSpacingItemDecoration(
         }
 
         val position = parent.getChildAdapterPosition(view)
-        val medium = items.getOrNull(position) as? Medium ?: return
-        val gridPositionToUse = if (useGridPosition) medium.gridPosition else position
+        val gridPositionToUse = when (val item = items.getOrNull(position)) {
+            is Medium -> if (useGridPosition) item.gridPosition else position
+            is ThumbnailSubfolder -> position
+            else -> return
+        }
         val column = gridPositionToUse % spanCount
 
         if (isScrollingHorizontally) {

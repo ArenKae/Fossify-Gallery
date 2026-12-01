@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- Opening a folder with both subfolders and media now shows the subfolders first, framed in the accent color, followed by the folder's own media, instead of a duplicate folder of the same name when grouping direct subfolders
+
 ### Fixed
 - Fixed a nested folder being shown at the top level when grouping direct subfolders
 

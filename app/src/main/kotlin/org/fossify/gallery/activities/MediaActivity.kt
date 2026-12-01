@@ -70,8 +70,11 @@ import org.fossify.gallery.extensions.directoryDB
 import org.fossify.gallery.extensions.emptyAndDisableTheRecycleBin
 import org.fossify.gallery.extensions.emptyTheRecycleBin
 import org.fossify.gallery.extensions.favoritesDB
+import org.fossify.gallery.extensions.getCachedDirectories
 import org.fossify.gallery.extensions.getCachedMedia
+import org.fossify.gallery.extensions.getDirsToShow
 import org.fossify.gallery.extensions.getHumanizedFilename
+import org.fossify.gallery.extensions.getSortedDirectories
 import org.fossify.gallery.extensions.isDownloadsFolder
 import org.fossify.gallery.extensions.launchAbout
 import org.fossify.gallery.extensions.launchCamera
@@ -107,9 +110,11 @@ import org.fossify.gallery.helpers.SLIDESHOW_START_ON_ENTER
 import org.fossify.gallery.helpers.VIDEO_PLAYER_APP
 import org.fossify.gallery.helpers.VIDEO_PLAYER_SYSTEM
 import org.fossify.gallery.interfaces.MediaOperationsListener
+import org.fossify.gallery.models.Directory
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
 import org.fossify.gallery.models.ThumbnailSection
+import org.fossify.gallery.models.ThumbnailSubfolder
 import java.io.File
 import java.io.IOException
 
@@ -135,6 +140,8 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private var mTempShowHiddenHandler = Handler()
     private var mCurrAsyncTask: GetMediaAsynctask? = null
     private var mZoomListener: MyRecyclerView.MyZoomListener? = null
+    private var mFolderMedia = ArrayList<ThumbnailItem>()
+    private var mSubfolders = ArrayList<Directory>()
 
     private var mStoredAnimateGifs = true
     private var mStoredCropThumbnails = true
@@ -149,6 +156,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private val binding by viewBinding(ActivityMediaBinding::inflate)
 
     companion object {
+        private const val OPEN_SUBFOLDER = 1
         var mMedia = ArrayList<ThumbnailItem>()
     }
 
@@ -198,6 +206,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
     override fun onResume() {
         super.onResume()
+        mMedia = mFolderMedia
         updateMenuColors()
         if (mStoredAnimateGifs != config.animateGifs) {
             getMediaAdapter()?.updateAnimateGifs(config.animateGifs)
@@ -273,7 +282,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         storeStateVariables()
         mLastMediaHandler.removeCallbacksAndMessages(null)
 
-        if (!mMedia.isEmpty()) {
+        if (!mFolderMedia.isEmpty()) {
             mCurrAsyncTask?.stopFetching()
         }
     }
@@ -321,9 +330,12 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
         if (requestCode == REQUEST_EDIT_IMAGE) {
             if (resultCode == RESULT_OK && resultData != null) {
-                mMedia.clear()
+                mFolderMedia.clear()
                 refreshItems()
             }
+        } else if (requestCode == OPEN_SUBFOLDER && resultCode == RESULT_OK) {
+            setResult(RESULT_OK, resultData)
+            finish()
         }
         super.onActivityResult(requestCode, resultCode, resultData)
     }
@@ -399,10 +411,11 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun startSlideshow() {
-        if (mMedia.isNotEmpty()) {
+        if (mFolderMedia.isNotEmpty()) {
             hideKeyboard()
+            mMedia = mFolderMedia
             Intent(this, ViewPagerActivity::class.java).apply {
-                val item = mMedia.firstOrNull { it is Medium } as? Medium ?: return
+                val item = mFolderMedia.firstOrNull { it is Medium } as? Medium ?: return
                 putExtra(SKIP_AUTHENTICATION, shouldSkipAuthentication())
                 putExtra(PATH, item.path)
                 putExtra(SHOW_ALL, mShowAll)
@@ -434,14 +447,15 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private fun searchQueryChanged(text: String) {
         ensureBackgroundThread {
             try {
-                val filtered = mMedia
+                val filtered = mFolderMedia
                     .filter { it is Medium && it.name.contains(text, true) } as ArrayList
                 filtered.sortBy { it is Medium && !it.name.startsWith(text, true) }
                 val grouped = MediaFetcher(applicationContext).groupMedia(
                     media = filtered as ArrayList<Medium>, path = mPath
                 )
                 runOnUiThread {
-                    if (grouped.isEmpty()) {
+                    val items = getItemsToShow(grouped, text)
+                    if (items.isEmpty()) {
                         binding.mediaEmptyTextPlaceholder.text =
                             getString(org.fossify.commons.R.string.no_items_found)
                         binding.mediaEmptyTextPlaceholder.beVisible()
@@ -451,8 +465,8 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                         binding.mediaFastscroller.beVisible()
                     }
 
-                    handleGridSpacing(grouped)
-                    getMediaAdapter()?.updateMedia(grouped)
+                    handleGridSpacing(items)
+                    getMediaAdapter()?.updateMedia(items)
                 }
             } catch (ignored: Exception) {
             }
@@ -504,15 +518,15 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             initZoomListener()
             MediaAdapter(
                 activity = this,
-                media = mMedia.clone() as ArrayList<ThumbnailItem>,
+                media = getItemsToShow(),
                 listener = this,
                 isAGetIntent = mIsGetImageIntent || mIsGetVideoIntent || mIsGetAnyIntent,
                 allowMultiplePicks = mAllowPickingMultiple,
                 path = mPath,
                 recyclerView = binding.mediaGrid
             ) {
-                if (it is Medium && !isFinishing) {
-                    itemClicked(it.path)
+                if (!isFinishing) {
+                    adapterItemClicked(it)
                 }
             }.apply {
                 setupZoomListener(mZoomListener)
@@ -527,13 +541,82 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             setupLayoutManager()
             handleGridSpacing()
         } else if (mLastSearchedText.isEmpty()) {
-            (currAdapter as MediaAdapter).updateMedia(mMedia)
+            (currAdapter as MediaAdapter).updateMedia(getItemsToShow())
             handleGridSpacing()
         } else {
             searchQueryChanged(mLastSearchedText)
         }
 
         setupScrollDirection()
+    }
+
+    private fun adapterItemClicked(item: Any) {
+        when (item) {
+            is Medium -> itemClicked(item.path)
+            is ThumbnailSubfolder -> openSubfolder(item.directory.path)
+        }
+    }
+
+    private fun getItemsToShow(
+        media: ArrayList<ThumbnailItem> = mFolderMedia,
+        searchText: String = ""
+    ): ArrayList<ThumbnailItem> {
+        val items = ArrayList<ThumbnailItem>(mSubfolders.size + media.size)
+        mSubfolders
+            .filter { it.name.contains(searchText, true) }
+            .mapTo(items) { ThumbnailSubfolder(it) }
+        items.addAll(media)
+        return items
+    }
+
+    private fun shouldShowSubfolders(): Boolean {
+        val isSpecialFolder = mShowAll || mPath.isEmpty() || mPath == FAVORITES || mPath == RECYCLE_BIN
+        return config.groupDirectSubfolders && !isSpecialFolder
+    }
+
+    private fun loadSubfolders(callback: () -> Unit) {
+        if (!shouldShowSubfolders()) {
+            mSubfolders = ArrayList()
+            callback()
+            return
+        }
+
+        getCachedDirectories(
+            getVideosOnly = mIsGetVideoIntent && !mIsGetImageIntent,
+            getImagesOnly = mIsGetImageIntent && !mIsGetVideoIntent
+        ) { dirs ->
+            val subfolders = getDirsToShow(
+                dirs = getSortedDirectories(dirs),
+                allDirs = dirs,
+                currentPathPrefix = mPath,
+                includeCurrentFolder = false
+            )
+
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    mSubfolders = subfolders
+                    callback()
+                }
+            }
+        }
+    }
+
+    private fun openSubfolder(path: String) {
+        hideKeyboard()
+        handleLockedFolderOpening(path) { success ->
+            if (success) {
+                Intent(this, MediaActivity::class.java).apply {
+                    putExtra(DIRECTORY, path)
+                    putExtra(SKIP_AUTHENTICATION, true)
+                    putExtra(GET_IMAGE_INTENT, mIsGetImageIntent)
+                    putExtra(GET_VIDEO_INTENT, mIsGetVideoIntent)
+                    putExtra(GET_ANY_INTENT, mIsGetAnyIntent)
+                    putExtra(SET_WALLPAPER_INTENT, isSetWallpaperIntent())
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, mAllowPickingMultiple)
+                    startActivityForResult(this, OPEN_SUBFOLDER)
+                }
+            }
+        }
     }
 
     private fun setupScrollDirection() {
@@ -599,7 +682,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun restoreAllFiles() {
-        val paths = mMedia.filter { it is Medium }.map { (it as Medium).path } as ArrayList<String>
+        val paths = mFolderMedia.filter { it is Medium }.map { (it as Medium).path } as ArrayList<String>
         showRestoreConfirmationDialog(paths.size) {
             restoreRecycleBinPaths(paths) {
                 ensureBackgroundThread {
@@ -658,26 +741,28 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         }
 
         mIsGettingMedia = true
-        if (mLoadedInitialPhotos) {
-            startAsyncTask()
-        } else {
-            getCachedMedia(
-                mPath,
-                mIsGetVideoIntent && !mIsGetImageIntent,
-                mIsGetImageIntent && !mIsGetVideoIntent
-            ) {
-                if (it.isEmpty()) {
-                    runOnUiThread {
-                        binding.mediaRefreshLayout.isRefreshing = true
+        val loadFromCache = !mLoadedInitialPhotos
+        mLoadedInitialPhotos = true
+        loadSubfolders {
+            if (loadFromCache) {
+                getCachedMedia(
+                    mPath,
+                    mIsGetVideoIntent && !mIsGetImageIntent,
+                    mIsGetImageIntent && !mIsGetVideoIntent
+                ) {
+                    if (it.isEmpty() && mSubfolders.isEmpty()) {
+                        runOnUiThread {
+                            binding.mediaRefreshLayout.isRefreshing = true
+                        }
+                    } else {
+                        gotMedia(it, true)
                     }
-                } else {
-                    gotMedia(it, true)
+                    startAsyncTask()
                 }
+            } else {
                 startAsyncTask()
             }
         }
-
-        mLoadedInitialPhotos = true
     }
 
     private fun startAsyncTask() {
@@ -690,7 +775,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             showAll = mShowAll
         ) {
             ensureBackgroundThread {
-                val oldMedia = mMedia.clone() as ArrayList<ThumbnailItem>
+                val oldMedia = mFolderMedia.clone() as ArrayList<ThumbnailItem>
                 val newMedia = it
                 try {
                     gotMedia(newMedia, false)
@@ -717,7 +802,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun isDirEmpty(): Boolean {
-        return if (mMedia.isEmpty() && config.filterMedia > 0) {
+        return if (mFolderMedia.isEmpty() && mSubfolders.isEmpty() && config.filterMedia > 0) {
             if (mPath != FAVORITES && mPath != RECYCLE_BIN) {
                 deleteDirectoryIfEmpty()
                 deleteDBDirectory()
@@ -828,12 +913,12 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mZoomListener = null
     }
 
-    private fun handleGridSpacing(media: ArrayList<ThumbnailItem> = mMedia) {
+    private fun handleGridSpacing(media: ArrayList<ThumbnailItem> = getItemsToShow()) {
         val viewType = config.getFolderViewType(if (mShowAll) SHOW_ALL else mPath)
         if (viewType == VIEW_TYPE_GRID) {
             val spanCount = config.mediaColumnCnt
             val spacing = config.thumbnailSpacing
-            val useGridPosition = media.firstOrNull() is ThumbnailSection
+            val useGridPosition = media.firstOrNull { it !is ThumbnailSubfolder } is ThumbnailSection
 
             var currentGridDecoration: GridSpacingItemDecoration? = null
             if (binding.mediaGrid.itemDecorationCount > 0) {
@@ -980,6 +1065,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun openInViewPager(path: String) {
+        mMedia = mFolderMedia
         Intent(this, ViewPagerActivity::class.java).apply {
             putExtra(SKIP_AUTHENTICATION, shouldSkipAuthentication())
             putExtra(PATH, path)
@@ -1005,13 +1091,15 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private fun gotMedia(media: ArrayList<ThumbnailItem>, isFromCache: Boolean) {
         mIsGettingMedia = false
         checkLastMediaChanged()
+        mFolderMedia = media
         mMedia = media
 
         runOnUiThread {
+            val showPlaceholder = media.isEmpty() && mSubfolders.isEmpty() && !isFromCache
             binding.loadingIndicator.hide()
             binding.mediaRefreshLayout.isRefreshing = false
-            binding.mediaEmptyTextPlaceholder.beVisibleIf(media.isEmpty() && !isFromCache)
-            binding.mediaEmptyTextPlaceholder2.beVisibleIf(media.isEmpty() && !isFromCache)
+            binding.mediaEmptyTextPlaceholder.beVisibleIf(showPlaceholder)
+            binding.mediaEmptyTextPlaceholder2.beVisibleIf(showPlaceholder)
 
             if (binding.mediaEmptyTextPlaceholder.isVisible()) {
                 binding.mediaEmptyTextPlaceholder.text = getString(R.string.no_media_with_filters)
@@ -1023,7 +1111,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mLatestMediaId = getLatestMediaId()
         mLatestMediaDateId = getLatestMediaByDateId()
         if (!isFromCache) {
-            val mediaToInsert = mMedia
+            val mediaToInsert = media
                 .filter { it is Medium && it.deletedTS == 0L }.map { it as Medium }
             Thread {
                 try {
@@ -1082,7 +1170,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                 return@deleteFiles
             }
 
-            mMedia.removeAll { filtered.map { it.path }.contains((it as? Medium)?.path) }
+            mFolderMedia.removeAll { filtered.map { it.path }.contains((it as? Medium)?.path) }
 
             ensureBackgroundThread {
                 val useRecycleBin = config.useRecycleBin
@@ -1093,7 +1181,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                 }
             }
 
-            if (mMedia.isEmpty()) {
+            if (mFolderMedia.isEmpty() && mSubfolders.isEmpty()) {
                 deleteDirectoryIfEmpty()
                 deleteDBDirectory()
                 finish()

@@ -260,7 +260,8 @@ fun Context.getSortedDirectories(source: ArrayList<Directory>): ArrayList<Direct
 fun Context.getDirsToShow(
     dirs: ArrayList<Directory>,
     allDirs: ArrayList<Directory>,
-    currentPathPrefix: String
+    currentPathPrefix: String,
+    includeCurrentFolder: Boolean = true
 ): ArrayList<Directory> {
     return if (config.groupDirectSubfolders) {
         dirs.forEach {
@@ -273,7 +274,7 @@ fun Context.getDirsToShow(
         updateSubfolderCounts(filledDirs, parentDirs)
 
         // show the current folder as an available option too, not just subfolders
-        if (currentPathPrefix.isNotEmpty()) {
+        if (includeCurrentFolder && currentPathPrefix.isNotEmpty()) {
             val currentFolder = allDirs.firstOrNull {
                 parentDirs.firstOrNull {
                     it.path.equals(currentPathPrefix, true)
