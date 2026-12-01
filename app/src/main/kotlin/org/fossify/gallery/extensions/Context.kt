@@ -346,13 +346,17 @@ fun Context.fillWithSharedDirectParents(dirs: ArrayList<Directory>): ArrayList<D
         }
     }
 
-    childCounts
-        .filter { dir -> dir.value > 1 && dirs.none { it.path.equals(dir.key, true) } }
-        .toList()
-        .sortedByDescending { it.first.length }
-        .forEach { (parent, _) ->
-            addParentWithoutMediaFiles(allDirs, parent)
+    val parents = sortedSetOf(compareByDescending<String> { it.length }.thenBy { it })
+    parents.addAll(childCounts.keys)
+    while (parents.isNotEmpty()) {
+        val parent = parents.pollFirst()
+        val isSharedParent = childCounts.getValue(parent) > 1 && dirs.none { it.path.equals(parent, true) }
+        val grandparent = File(parent).parent
+        if (isSharedParent && addParentWithoutMediaFiles(allDirs, parent) && grandparent != null) {
+            parents.add(grandparent)
+            childCounts[grandparent] = (childCounts[grandparent] ?: 0) + 1
         }
+    }
     return allDirs
 }
 
